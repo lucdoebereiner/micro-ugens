@@ -71,7 +71,16 @@ struct Grain {
     double delayStart;      // starting delay time (samples)
     
     float envShape;         // 0=percussive, 0.5=hanning, 1=reversed
-    
+
+    // Envelope constants derived from envShape, cached at grain birth so the
+    // per-sample path does no pow/exp beyond the one unavoidable cos/exp.
+    float envTilt;          // phase at which attack turns into decay
+    float envInvTilt;       // 1 / envTilt
+    float envInvDecayLen;   // 1 / (1 - envTilt), floored
+    float envExpAmount;     // 0 = pure cosine, 1 = pure exponential
+    float envExpRate;
+    float envInvExpNorm;    // 1 / (1 - exp(-envExpRate))
+
     float* panAmps;         // pre-computed per-channel amplitudes
 };
 
@@ -88,7 +97,8 @@ struct SubGrain : public Unit {
     int m_delayWritePos;
     
     double m_triggerPhase;
-    
+    double m_prevDensity;    // for control-rate density interpolation
+
     uint32 m_randState;
     
     double m_sampleRate;
@@ -159,6 +169,14 @@ static inline float getInput(SubGrain* unit, int index, int sampleIndex) {
     }
 }
 
+// Density is integrated per sample, so an absurd value would spin the trigger
+// loop (and the grain allocator) for thousands of iterations per sample on the
+// audio thread. More than one grain per sample is meaningless anyway.
+static inline double sg_clampDensity(double density, double sampleRate) {
+    if (!sg_isfinite_d(density) || density <= 0.0) return 0.0;
+    return (density > sampleRate) ? sampleRate : density;
+}
+
 static inline double nextRandom(SubGrain* unit) {
     uint32 x = unit->m_randState;
     x ^= x << 13;
@@ -222,7 +240,10 @@ static float cubicInterp(const float* data, int frames, double pos) {
     
     int i1 = (int)pos;
     double frac = pos - i1;
-    
+    // sg_wrap can return exactly `frames` for tiny negative inputs (rounding),
+    // and i1 indexes data[] directly.
+    if (i1 >= frames) { i1 = 0; frac = 0.0; }
+
     int i0 = (i1 - 1 + frames) % frames;
     int i2 = (i1 + 1) % frames;
     int i3 = (i1 + 2) % frames;
@@ -329,47 +350,58 @@ static float sincInterp(const float* data, int frames, double pos, double rate) 
 // Envelope: single parameter morphing
 // ============================================================
 
-static float computeEnvelope(double phase, float shape) {
-    // shape: 0 = sharp attack + exp decay (percussive)
-    //        0.5 = hanning (symmetric)
-    //        1 = exp attack + sharp decay (reversed)
-    
-    if (phase < 0.0 || phase > 1.0 || !sg_isfinite_d(phase)) return 0.0f;
+// Cache the shape-dependent constants once per grain.
+// shape: 0 = sharp attack + exp decay (percussive)
+//        0.5 = hanning (symmetric)
+//        1 = exp attack + sharp decay (reversed)
+static void setEnvelopeShape(Grain* g, float shape) {
     shape = sg_clampf(shape, 0.0f, 1.0f);
-    
+    g->envShape = shape;
+
     float tilt = 0.02f + shape * 0.96f;
     float decayLen = 1.0f - tilt;
     if (decayLen < 0.02f) decayLen = 0.02f;
-    
+
     float expAmount = std::abs(shape - 0.5f) * 2.0f;
     float expRate = 4.0f + expAmount * 8.0f;
     float expNorm = 1.0f - std::exp(-expRate);
     if (expNorm < 0.001f) expNorm = 0.001f;
-    
+
+    g->envTilt = tilt;
+    g->envInvTilt = 1.0f / tilt;
+    g->envInvDecayLen = 1.0f / decayLen;
+    g->envExpAmount = expAmount;
+    g->envExpRate = expRate;
+    g->envInvExpNorm = 1.0f / expNorm;
+}
+
+static float computeEnvelope(double phase, const Grain* g) {
+    if (phase < 0.0 || phase > 1.0 || !sg_isfinite_d(phase)) return 0.0f;
+
     float env;
-    
-    if (phase < tilt) {
-        float t = (float)(phase / tilt);
+
+    if (phase < (double)g->envTilt) {
+        float t = (float)phase * g->envInvTilt;
         float cosEnv = 0.5f * (1.0f - std::cos((float)PI * t));
-        
-        if (shape <= 0.5f) {
+
+        if (g->envShape <= 0.5f || g->envExpAmount <= 0.0f) {
             env = cosEnv;
         } else {
-            float expEnv = (1.0f - std::exp(-t * expRate)) / expNorm;
-            env = cosEnv * (1.0f - expAmount) + expEnv * expAmount;
+            float expEnv = (1.0f - std::exp(-t * g->envExpRate)) * g->envInvExpNorm;
+            env = cosEnv * (1.0f - g->envExpAmount) + expEnv * g->envExpAmount;
         }
     } else {
-        float t = (float)((phase - tilt) / decayLen);
+        float t = (float)(phase - (double)g->envTilt) * g->envInvDecayLen;
         float cosEnv = 0.5f * (1.0f + std::cos((float)PI * t));
-        
-        if (shape >= 0.5f) {
+
+        if (g->envShape >= 0.5f || g->envExpAmount <= 0.0f) {
             env = cosEnv;
         } else {
-            float expEnv = std::exp(-t * expRate);
-            env = cosEnv * (1.0f - expAmount) + expEnv * expAmount;
+            float expEnv = std::exp(-t * g->envExpRate);
+            env = cosEnv * (1.0f - g->envExpAmount) + expEnv * g->envExpAmount;
         }
     }
-    
+
     return sg_clampf(env, 0.0f, 1.0f);
 }
 
@@ -384,12 +416,15 @@ static float processGrain(SubGrain* unit, Grain* grain,
     
     float bufferSample = 0.0f;
     float delaySample = 0.0f;
-    
+
     double readOffset = grain->readPos * grain->readInc;
     double absRate = std::abs(grain->readInc);
-    
+
+    // Skip the source that is mixed out entirely - a sinc read is expensive.
+    float mix = sg_clampf(grain->bufferMix, 0.0f, 1.0f);
+
     // Read from buffer
-    if (bufferData && bufferFrames > 0) {
+    if (mix > 0.0f && bufferData && bufferFrames > 0) {
         double bufPos = grain->bufferStart + readOffset;
         bufPos = sg_wrap(bufPos, (double)bufferFrames);
         
@@ -403,7 +438,7 @@ static float processGrain(SubGrain* unit, Grain* grain,
     }
     
     // Read from delay line - delayStart is the START INDEX, advance by readOffset
-    if (delayLine && unit->m_delayFrames > 0) {
+    if (mix < 1.0f && delayLine && unit->m_delayFrames > 0) {
         double delayPos = grain->delayStart + readOffset;
         delayPos = sg_wrap(delayPos, (double)unit->m_delayFrames);
         
@@ -416,12 +451,11 @@ static float processGrain(SubGrain* unit, Grain* grain,
         }
     }
     
-    float mix = sg_clampf(grain->bufferMix, 0.0f, 1.0f);
     float sample = delaySample * (1.0f - mix) + bufferSample * mix;
-    
+
     grain->readPos += 1.0;
-    
-    float env = computeEnvelope(grain->phase, grain->envShape);
+
+    float env = computeEnvelope(grain->phase, grain);
     sample *= env;
     
     grain->phase += grain->phaseInc;
@@ -492,48 +526,55 @@ static void triggerGrain(SubGrain* unit, double subsampleOffset, int sampleIndex
     // head advances at 1 sample/sample. The gap between write and read is
     //     gap(k) = delaySamples + k * (1 - rate)
     // For rate > 1 the gap shrinks, so minDelay must be large enough that the
-    // grain never catches the write head. For rate < 0 the gap grows, so
-    // maxDelay must leave room before it wraps past the write head.
+    // grain never catches the write head. For rate < 1 (including negative
+    // rates, where 1 - rate = 1 + |rate|) the gap grows, so maxDelay must
+    // leave room before it wraps past the write head from behind.
     double rateD = (double)rate;
-    double absRate = std::abs(rateD);
     double durationSamples = (double)duration * unit->m_sampleRate;
     const double interpSafety = 34.0; // max sinc halfTaps + slack
     const double blockSize = (double)unit->mWorld->mFullRate.mBufLength;
+
+    // Hard limit: whatever the rate, the read head has to stay inside the line.
+    double lineLimit = (double)unit->m_delayFrames - interpSafety;
+    if (lineLimit < 1.0) lineLimit = 1.0;
 
     double minDelay = blockSize + interpSafety;
     if (rateD > 1.0) {
         minDelay += durationSamples * (rateD - 1.0);
     }
+    if (minDelay > lineLimit) minDelay = lineLimit;
 
-    double maxDelay = (double)unit->m_delayFrames - interpSafety;
-    if (rateD < 0.0) {
-        maxDelay -= durationSamples * (1.0 + absRate);
+    double maxDelay = lineLimit;
+    if (rateD < 1.0) {
+        maxDelay -= durationSamples * (1.0 - rateD);
     }
-
     if (maxDelay < minDelay) {
-        // Rate × duration too large for this delay line: grain can't avoid
-        // the write head. Clamp to max delay (safer than refusing to play).
+        // Rate × duration too large for this delay line: the grain cannot
+        // avoid the write head. Play it anyway at the closest legal delay,
+        // which is still inside the line thanks to the lineLimit clamp above.
         maxDelay = minDelay;
     }
 
-    double delaySamples = (1.0 - (double)position) *
-                          ((double)unit->m_delayFrames - interpSafety);
+    double delaySamples = (1.0 - (double)position) * lineLimit;
     if (delaySamples < minDelay) delaySamples = minDelay;
     if (delaySamples > maxDelay) delaySamples = maxDelay;
-    
-    // Store the actual buffer index where this grain starts reading
-    // currentWritePos is where we JUST wrote, so currentWritePos-1 is the newest sample
-    double startIndex = (double)currentWritePos - delaySamples;
+
+    // Store the actual buffer index where this grain starts reading.
+    // The grain was born subsampleOffset samples ago, when the write head was
+    // at currentWritePos - subsampleOffset; the delay is measured from there.
+    double startIndex = (double)currentWritePos - subsampleOffset - delaySamples;
     g->delayStart = sg_wrap(startIndex, (double)unit->m_delayFrames);
-    
-    // Rate
+
+    // Rate. The grain is already subsampleOffset samples old at this sample,
+    // so its read head has advanced by subsampleOffset * rate - matching the
+    // envelope phase set above.
     g->readInc = (double)rate;
-    g->readPos = -subsampleOffset;
+    g->readPos = subsampleOffset;
     
     // Envelope shape
-    g->envShape = getInput(unit, 12, sampleIndex);
-    if (!sg_isfinite(g->envShape)) g->envShape = 0.5f;
-    g->envShape = sg_clampf(g->envShape, 0.0f, 1.0f);
+    float envShape = getInput(unit, 12, sampleIndex);
+    if (!sg_isfinite(envShape)) envShape = 0.5f;
+    setEnvelopeShape(g, envShape);
     
     // Pan
     float pan = getInput(unit, 13, sampleIndex);
@@ -604,7 +645,7 @@ void SubGrain_Ctor(SubGrain *unit) {
             g->bufferStart = 0.0;
             g->delayStart = 0.0;
             g->bufferMix = 1.0f;
-            g->envShape = 0.5f;
+            setEnvelopeShape(g, 0.5f);
             g->panAmps = unit->m_panAmpStorage + (i * unit->m_numChannels);
             for (int ch = 0; ch < unit->m_numChannels; ++ch) {
                 g->panAmps[ch] = (ch == 0) ? 1.0f : 0.0f;
@@ -613,7 +654,8 @@ void SubGrain_Ctor(SubGrain *unit) {
     }
     
     unit->m_triggerPhase = 0.5;  // Avoid immediate trigger
-    
+    unit->m_prevDensity = sg_clampDensity(sg_sanitize(IN0(6)), unit->m_sampleRate);
+
     unit->m_randState = (uint32)(unit->mParent->mRGen->irand(0x7FFFFFFF)) | 1;
     for (int i = 0; i < 10; ++i) nextRandom(unit);
 
@@ -700,7 +742,11 @@ void SubGrain_next(SubGrain *unit, int nSamples) {
     // Refresh buffer cache EVERY BLOCK (buffer can be reallocated)
     unit->m_bufData = nullptr;
     unit->m_bufFrames = 0;
-    
+
+    // Held for the whole block: grains read the buffer throughout the sample
+    // loop, so the shared lock has to outlive it. (No-op under scsynth.)
+    SndBuf* lockedBuf = nullptr;
+
     float bufnum = sg_sanitize(unit->mInput[4]->mBuffer[0]);
     if (bufnum >= 0.0f) {
         uint32 bufIdx = (uint32)bufnum;
@@ -709,8 +755,16 @@ void SubGrain_next(SubGrain *unit, int nSamples) {
             if (buf && buf->data && buf->frames > 0) {
                 // MONO BUFFERS ONLY - reject multi-channel
                 if (buf->channels == 1) {
-                    unit->m_bufData = buf->data;
-                    unit->m_bufFrames = buf->frames;
+                    ACQUIRE_SNDBUF_SHARED(buf);
+                    // Re-check under the lock: the buffer may have been
+                    // reallocated between the test above and the acquire.
+                    if (buf->data && buf->frames > 0 && buf->channels == 1) {
+                        unit->m_bufData = buf->data;
+                        unit->m_bufFrames = buf->frames;
+                        lockedBuf = buf;
+                    } else {
+                        RELEASE_SNDBUF_SHARED(buf);
+                    }
                 } else if ((int)bufIdx != unit->m_lastWarnedBufnum) {
                     Print("SubGrain: buffer %d has %d channels; only mono "
                           "buffers are supported, ignoring.\n",
@@ -728,7 +782,21 @@ void SubGrain_next(SubGrain *unit, int nSamples) {
     
     // STEP 3: Process samples
     int interp = (int)getInput(unit, 15, 0);
-    
+
+    // Density is the only parameter that is integrated per sample rather than
+    // sampled per grain, so a control-rate value is ramped across the block
+    // (SC's CALCSLOPE convention). Without this a kr density sweep steps at the
+    // block rate, which defeats the subsample-accurate scheduling below.
+    bool densityIsAudio = (unit->mInput[6]->mCalcRate == calc_FullRate);
+    double densityCur = unit->m_prevDensity;
+    double densitySlope = 0.0;
+    if (!densityIsAudio) {
+        double densityNext = sg_clampDensity(sg_sanitize(unit->mInput[6]->mBuffer[0]),
+                                             unit->m_sampleRate);
+        densitySlope = (densityNext - densityCur) / (double)nSamples;
+        unit->m_prevDensity = densityNext;
+    }
+
     for (int i = 0; i < nSamples; ++i) {
         // Write input to delay line
         if (unit->m_delayLine) {
@@ -737,22 +805,31 @@ void SubGrain_next(SubGrain *unit, int nSamples) {
         }
         
         // Get trigger parameters
-        float density = getInput(unit, 6, i);
+        double density;
+        if (densityIsAudio) {
+            density = sg_clampDensity((double)getInput(unit, 6, i), unit->m_sampleRate);
+        } else {
+            density = densityCur;
+            densityCur += densitySlope;
+            if (density < 0.0) density = 0.0;
+        }
         float regularity = getInput(unit, 7, i);
-        
+
         // density <= 0 means no new grains (silence when existing grains finish)
-        if (density > 0.0f) {
+        if (density > 0.0) {
             regularity = sg_clampf(regularity, 0.0f, 1.0f);
             double phaseInc = density * unit->m_sampleDur;
-            
+
             unit->m_triggerPhase += phaseInc;
-            
+
             // Handle MULTIPLE triggers per sample at high density
             while (unit->m_triggerPhase >= 1.0) {
+                // The phase crossed 1.0 (overshoot / phaseInc) samples ago:
+                // that fraction IS the grain's age at this sample.
                 double overshoot = unit->m_triggerPhase - 1.0;
-                double triggerSubsample = 1.0 - (overshoot / phaseInc);
+                double triggerSubsample = overshoot / phaseInc;
                 triggerSubsample = sg_clamp(triggerSubsample, 0.0, 0.999);
-                
+
                 bool doTrigger;
                 if (regularity >= 0.999f) {
                     doTrigger = true;
@@ -803,6 +880,16 @@ void SubGrain_next(SubGrain *unit, int nSamples) {
             float val = unit->m_outputAccum ? unit->m_outputAccum[i * unit->m_numChannels + ch] : 0.0f;
             OUT(ch)[i] = sg_sanitize(val);
         }
+    }
+
+    // numChannels is clamped in the ctor; if the graph asked for more outputs
+    // than that, silence them rather than leaving stale wire contents.
+    for (int ch = unit->m_numChannels; ch < (int)unit->mNumOutputs; ++ch) {
+        memset(OUT(ch), 0, nSamples * sizeof(float));
+    }
+
+    if (lockedBuf) {
+        RELEASE_SNDBUF_SHARED(lockedBuf);
     }
 }
 

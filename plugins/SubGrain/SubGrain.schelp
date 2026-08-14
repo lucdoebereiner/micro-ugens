@@ -18,13 +18,15 @@ LIST::
 ::
 
 note::
-Buffer must be mono. Multi-channel buffers will be silently ignored.
+Buffer must be mono. Multi-channel buffers are ignored (with a warning posted once).
 Use Buffer.readChannel to load a single channel from multi-channel files.
 ::
 
 SUBSECTION:: Parameter rates
 
-All parameters except numChannels, maxGrains, and maxDelayTime can be modulated at control or audio rate. Parameters are sampled at each grain's birth.
+All parameters except numChannels, maxGrains, and maxDelayTime can be modulated at control or audio rate. Parameters are sampled at each grain's birth, so a control-rate value is simply the value in force when the grain starts.
+
+code::density:: is the exception: it drives the trigger phase every sample, so a control-rate density is linearly interpolated across the control block. Sweeping density at control rate therefore stays smooth, with no stepping at the block rate.
 
 CLASSMETHODS::
 

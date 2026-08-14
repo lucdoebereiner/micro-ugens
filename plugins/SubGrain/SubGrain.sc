@@ -39,7 +39,11 @@ SubGrain : MultiOutUGen {
             panSpread = 0,          // random pan spread (kr/ar)
             
             interpolation = 0;      // 0=cubic, 1=6-point, 2=sinc (kr)
-        
+
+        // must match the clamps in SubGrain_Ctor, otherwise the UGen would
+        // declare more outputs than it writes
+        numChannels = numChannels.asInteger.clip(1, 32);
+
         ^this.multiNew('audio',
             numChannels, maxGrains, maxDelayTime,
             input, buffer,
@@ -55,7 +59,7 @@ SubGrain : MultiOutUGen {
     
     init { arg ... theInputs;
         inputs = theInputs;
-        ^this.initOutputs(theInputs[0].asInteger, rate);
+        ^this.initOutputs(theInputs[0].asInteger.clip(1, 32), rate);
     }
     
     checkInputs {

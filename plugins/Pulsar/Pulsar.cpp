@@ -104,6 +104,7 @@ static inline double computeEnvelope(double t, double a, double b, double invPea
 
 struct Pulsar : public Unit {
     double m_phase;           // main train phase [0, 1)
+    double m_prevFreq;        // for control-rate freq interpolation
     float m_prevSyncPhase;    // for edge detection in hard/soft sync (first input)
     
     int m_maxPulsarets;       // maximum simultaneous pulsarets
@@ -131,6 +132,7 @@ void Pulsar_Ctor(Pulsar *unit) {
     float initPhase = ZIN0(9);
     initPhase = pulsar_clampf(initPhase, 0.0f, 1.0f);
     unit->m_phase = (double)initPhase;
+    unit->m_prevFreq = (double)pulsar_sanitize(ZIN0(0));
     unit->m_prevSyncPhase = 0.0f;
     
     // Max pulsarets from input 10
@@ -252,6 +254,19 @@ void Pulsar_next(Pulsar *unit, int nSamples) {
     int syncModeRate = INRATE(7);
     int syncThresholdRate = INRATE(8);
     
+    // freq drives the phase integrator, so a control-rate value is ramped
+    // across the block (SC's CALCSLOPE convention) instead of being held flat -
+    // otherwise a kr frequency sweep steps at the block rate, which the
+    // subsample-accurate triggering below cannot compensate for. All other
+    // parameters are sampled per pulsaret, where holding is correct.
+    double freqCur = unit->m_prevFreq;
+    double freqSlope = 0.0;
+    if (freqRate != calc_FullRate) {
+        double freqNext = (double)pulsar_sanitize(freqIn[0]);
+        freqSlope = (freqNext - freqCur) / (double)nSamples;
+        unit->m_prevFreq = freqNext;
+    }
+
     double phase = unit->m_phase;
     float prevSyncPhase = unit->m_prevSyncPhase;
     double sampleDur = unit->m_sampleDur;
@@ -260,7 +275,13 @@ void Pulsar_next(Pulsar *unit, int nSamples) {
     
     for (int i = 0; i < nSamples; ++i) {
         // Get parameters
-        float freq = (freqRate == calc_FullRate) ? freqIn[i] : freqIn[0];
+        float freq;
+        if (freqRate == calc_FullRate) {
+            freq = freqIn[i];
+        } else {
+            freq = (float)freqCur;
+            freqCur += freqSlope;
+        }
         float formantRatio = (formantRate == calc_FullRate) ? formantRatioIn[i] : formantRatioIn[0];
         float width = (widthRate == calc_FullRate) ? widthIn[i] : widthIn[0];
         float shapeA = (shapeARate == calc_FullRate) ? shapeAIn[i] : shapeAIn[0];
